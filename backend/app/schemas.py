@@ -37,4 +37,23 @@ class GenerateTripRequest(BaseModel):
     travelers: int = 2
     style: str = "budget"
     interests: list[str] = []
+
+
+class RoadRouteSummary(BaseModel):
+    road_available: bool = False
+    is_international: bool = False
+    distance_km: Optional[float] = None
+    duration_hours: Optional[float] = None
+    provider: Optional[str] = None
+    straight_line_km: Optional[float] = None
+    reason: Optional[str] = None
+    error: Optional[str] = None
+
+
+class CostBreakdown(BaseModel):
+    stay_inr: int = 0
+    transport_inr: int = 0
+    food_inr: int = 0
+    local_travel_inr: int = 0
+    activities_inr: int = 0
     

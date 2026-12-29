@@ -178,7 +178,9 @@ def generate_trip(
         "destination": payload.destination,
         "budget_inr": payload.budget_inr,
         "total_estimated_cost_inr": result.get("total_estimated_cost_inr"),
-        "budget_ok": result.get("budget_ok"),
+        "budget_ok": bool(result.get("budget_ok")),
+        "is_under_budget": bool(result.get("budget_ok")),
+        "is_international": bool(result.get("is_international")),
         "estimated_cost_breakdown": result.get("estimated_cost_breakdown"),
         "weather": result.get("weather_data"),
         "packing_list": result.get("packing_list"),
@@ -241,6 +243,10 @@ def get_trip_history(current_user: dict = Depends(get_current_user)):
                     "budget_inr": budget,
                     "total_estimated_cost_inr": total_cost,
                     "budget_ok": total_cost <= budget,
+                    "is_under_budget": total_cost <= budget,
+                    "is_international": bool(
+                        (transport_opts.get("road_route") or {}).get("is_international", False)
+                    ),
                     "estimated_cost_breakdown": itin.get("cost_breakdown") or {},
                     "weather": itin.get("weather_json") or {},
                     "packing_list": itin.get("packing_list") or [],

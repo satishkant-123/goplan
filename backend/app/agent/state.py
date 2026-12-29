@@ -11,9 +11,14 @@ class TripState(TypedDict):
     travelers: int
     preferences: Dict[str, Any]
 
-    # Coordinates
+    # Coordinates & geography
     origin_coords: Optional[Dict[str, float]]
     dest_coords: Optional[Dict[str, float]]
+    origin_country: Optional[str]
+    dest_country: Optional[str]
+    is_international: bool
+    road_available: bool
+    flight_estimate: Optional[Dict[str, Any]]
 
     # Tool outputs
     weather_data: Optional[Dict[str, Any]]

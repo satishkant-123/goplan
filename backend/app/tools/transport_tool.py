@@ -1,9 +1,86 @@
+import math
 import httpx
-from urllib.parse import quote_plus
-from typing import Dict, Any, List
-from app.config import settings
 from datetime import datetime
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus
+from app.config import settings
+
+MAX_PRACTICAL_ROAD_KM = 1500.0
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance between two coordinates in kilometers."""
+    r = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dphi / 2) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    )
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def is_india_country(country: Optional[str]) -> bool:
+    """Checks whether a geocoded country name/code represents India."""
+    if not country:
+        return False
+    norm = country.strip().lower()
+    return norm in ("india", "in", "republic of india")
+
+
+def is_domestic_india_route(
+    origin_country: Optional[str],
+    dest_country: Optional[str],
+    straight_line_km: Optional[float] = None,
+) -> bool:
+    """Returns True only when both origin and destination are within India."""
+    if origin_country and dest_country:
+        return is_india_country(origin_country) and is_india_country(dest_country)
+    # Fallback if geocoding missed country: only assume domestic if reasonably short
+    if straight_line_km is not None and straight_line_km > 2500:
+        return False
+    return is_india_country(origin_country) and is_india_country(dest_country)
+
+
+def estimate_round_trip_flight_per_person(
+    distance_km: float,
+    is_international: bool,
+) -> Dict[str, Any]:
+    """
+    Distance/region tier ke basis par realistic round-trip economy flight fare (INR) per person return karta hai.
+    """
+    d = max(float(distance_km or 0), 100.0)
+
+    if is_international:
+        if d <= 1800:
+            fare, duration = 18000, "2–3.5 hrs (each way)"
+        elif d <= 3200:
+            fare, duration = 28000, "3.5–5.5 hrs (each way)"
+        elif d <= 5800:
+            # India <-> East Asia (e.g., South Korea, Japan, Vietnam, Bali)
+            fare, duration = 42500, "6–9 hrs (each way)"
+        elif d <= 8500:
+            # India <-> UK / Europe / Australia
+            fare, duration = 68000, "9–12 hrs (each way)"
+        else:
+            # India <-> North / South America
+            fare, duration = 105000, "14–19 hrs (each way)"
+    else:
+        if d <= 600:
+            fare, duration = 6500, "1.5–2 hrs (each way)"
+        elif d <= 1200:
+            fare, duration = 9500, "2–2.5 hrs (each way)"
+        elif d <= 2000:
+            fare, duration = 12500, "2.5–3.5 hrs (each way)"
+        else:
+            fare, duration = 15500, "3.5–4.5 hrs (each way)"
+
+    return {
+        "fare_per_person_inr": fare,
+        "duration": duration,
+        "distance_km": round(d, 1),
+    }
 
 
 def get_road_route_summary(
@@ -11,11 +88,31 @@ def get_road_route_summary(
     origin_lon: float,
     dest_lat: float,
     dest_lon: float,
+    is_international: bool = False,
+    max_road_km: float = MAX_PRACTICAL_ROAD_KM,
 ) -> Dict[str, Any]:
     """
     Exact road distance (km) aur driving duration nikalta hai.
-    Pehle OpenRouteService (HeiGIT) try karta hai, fallback ke liye free OSRM use karta hai.
+    International routes, > max_road_km distance, ya ORS/OSRM failure par road_available=False return karta hai.
     """
+    crow_km = round(haversine_km(origin_lat, origin_lon, dest_lat, dest_lon), 1)
+
+    if is_international:
+        return {
+            "road_available": False,
+            "is_international": True,
+            "straight_line_km": crow_km,
+            "reason": "International route — air travel required",
+        }
+
+    if crow_km > max_road_km:
+        return {
+            "road_available": False,
+            "is_international": False,
+            "straight_line_km": crow_km,
+            "reason": f"Distance exceeds {int(max_road_km)} km practical road limit",
+        }
+
     # 1. Try OpenRouteService (updated HeiGIT endpoint)
     if settings.ORS_API_KEY:
         ors_url = "https://api.heigit.org/openrouteservice/v2/directions/driving-car"
@@ -34,10 +131,20 @@ def get_road_route_summary(
                 res = client.post(ors_url, json=body, headers=headers)
                 if res.status_code == 200:
                     summary = res.json()["routes"][0]["summary"]
+                    dist_km = round(summary["distance"] / 1000, 1)
+                    if dist_km > max_road_km:
+                        return {
+                            "road_available": False,
+                            "is_international": False,
+                            "straight_line_km": crow_km,
+                            "reason": f"Road distance ({dist_km} km) exceeds {int(max_road_km)} km limit",
+                        }
                     return {
-                        "distance_km": round(summary["distance"] / 1000, 1),
+                        "distance_km": dist_km,
                         "duration_hours": round(summary["duration"] / 3600, 2),
                         "provider": "openrouteservice",
+                        "road_available": True,
+                        "is_international": False,
                     }
         except Exception:
             pass
@@ -52,19 +159,39 @@ def get_road_route_summary(
             res = client.get(osrm_url)
             res.raise_for_status()
             route = res.json()["routes"][0]
+            dist_km = round(route["distance"] / 1000, 1)
+            if dist_km > max_road_km:
+                return {
+                    "road_available": False,
+                    "is_international": False,
+                    "straight_line_km": crow_km,
+                    "reason": f"Road distance ({dist_km} km) exceeds {int(max_road_km)} km limit",
+                }
             return {
-                "distance_km": round(route["distance"] / 1000, 1),
+                "distance_km": dist_km,
                 "duration_hours": round(route["duration"] / 3600, 2),
                 "provider": "osrm",
+                "road_available": True,
+                "is_international": False,
             }
     except Exception as e:
-        return {"error": str(e)}
+        return {
+            "road_available": False,
+            "is_international": False,
+            "straight_line_km": crow_km,
+            "error": str(e),
+        }
 
 
-def build_transport_booking_links(origin: str, destination: str, start_date: str) -> dict:
+def build_transport_booking_links(
+    origin: str,
+    destination: str,
+    start_date: str,
+    is_international: bool = False,
+) -> dict:
     """
-    Origin, destination aur start_date ke saath reliable booking links generate karta hai.
-    start_date expected format: 'YYYY-MM-DD'
+    Origin, destination aur start_date ke saath context-aware booking links generate karta hai.
+    Indian domestic links sirf domestic India trips ke liye return hote hain.
     """
     o = quote_plus(origin.strip())
     d = quote_plus(destination.strip())
@@ -79,6 +206,22 @@ def build_transport_booking_links(origin: str, destination: str, start_date: str
         date_iso = start_date.strip()
         date_dmy = start_date.strip()
         date_dmony = start_date.strip()
+
+    if is_international:
+        return {
+            "flights_google_url": (
+                f"https://www.google.com/travel/flights?q=Flights+from+{o}+to+{d}+on+{date_iso}"
+            ),
+            "hotels_google_url": (
+                f"https://www.google.com/travel/hotels/{d}?q=hotels+in+{d}&dates={date_iso}"
+            ),
+            "local_transit_url": (
+                f"https://www.google.com/maps/search/?api=1&query=public+transit+in+{d}"
+            ),
+            "route_maps_url": (
+                f"https://www.google.com/maps/dir/?api=1&origin={o}&destination={d}&travelmode=transit"
+            ),
+        }
 
     return {
         "trains_confirmtkt_url": (

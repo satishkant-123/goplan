@@ -108,6 +108,8 @@ interface TripResult {
   budget_inr?: number;
   total_estimated_cost_inr?: number;
   budget_ok: boolean;
+  is_under_budget?: boolean;
+  is_international?: boolean;
   estimated_cost_breakdown?: Record<string, number>;
   weather?: {
     city: string;
@@ -125,6 +127,10 @@ interface TripResult {
     distance_km?: number;
     duration_hours?: number;
     provider?: string;
+    road_available?: boolean;
+    is_international?: boolean;
+    straight_line_km?: number;
+    reason?: string;
   };
   transport_links?: Record<string, string>;
   itinerary: {
@@ -139,6 +145,14 @@ interface TripResult {
     days: DayPlan[];
   };
   logs?: string[];
+}
+
+function isRoadRouteAvailable(trip: TripResult): boolean {
+  if (trip.is_international || trip.road_route?.is_international) return false;
+  if (trip.road_route?.road_available === false) return false;
+  const dist = trip.road_route?.distance_km;
+  if (!dist || dist <= 0 || dist > 1500) return false;
+  return true;
 }
 
 function getTransportIcon(mode: string) {
@@ -2266,27 +2280,24 @@ export default function Home() {
                           const bud = result.budget_inr ?? 0;
                           const diff = bud - est; // positive = under budget, negative = over budget
                           const absDiff = Math.abs(diff);
+                          const isUnder =
+                            bud > 0
+                              ? est <= bud
+                              : (result.is_under_budget ?? result.budget_ok);
 
-                          let statusLabel = "Budget Friendly";
-                          let statusSub = "Exact budget fit";
+                          let statusLabel = "Under Budget";
+                          let statusSub =
+                            diff === 0
+                              ? "Exact budget fit"
+                              : `₹${absDiff.toLocaleString("en-IN")} saved`;
                           let badgeClass =
                             "border border-[#B6CBB2] bg-[#D7E3D4]/75 text-[#2F422D] dark:border-[#495C46] dark:bg-[#2C372B] dark:text-[#CAD9C5]";
 
-                          if (diff < 0) {
+                          if (!isUnder) {
                             statusLabel = "Over Budget";
                             statusSub = `₹${absDiff.toLocaleString("en-IN")} over budget`;
                             badgeClass =
                               "border border-[#E5B8A8] bg-[#F8E4DD] text-[#8A3520] dark:border-[#783A2C] dark:bg-[#3A211C] dark:text-[#F2B1A0]";
-                          } else if (diff >= 0 && bud > 0 && diff / bud <= 0.1) {
-                            statusLabel = "Budget Friendly";
-                            statusSub = `₹${absDiff.toLocaleString("en-IN")} under budget`;
-                            badgeClass =
-                              "border border-[#B6CBB2] bg-[#D7E3D4]/75 text-[#2F422D] dark:border-[#495C46] dark:bg-[#2C372B] dark:text-[#CAD9C5]";
-                          } else if (diff > 0) {
-                            statusLabel = "Under Budget";
-                            statusSub = `₹${absDiff.toLocaleString("en-IN")} saved`;
-                            badgeClass =
-                              "border border-[#A4C1CC] bg-[#C6DCE4]/75 text-[#233942] dark:border-[#466370] dark:bg-[#2C424B] dark:text-[#D5E9F0]";
                           }
 
                           return (
@@ -2294,7 +2305,7 @@ export default function Home() {
                               <div
                                 className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold ${badgeClass}`}
                               >
-                                {diff < 0 ? (
+                                {!isUnder ? (
                                   <AlertCircle className="h-3.5 w-3.5" />
                                 ) : (
                                   <Check className="h-3.5 w-3.5" />
@@ -2304,7 +2315,7 @@ export default function Home() {
                               </div>
                               <p
                                 className={`text-[11px] font-semibold ${
-                                  diff < 0
+                                  !isUnder
                                     ? "text-[#9C3B22] dark:text-[#F2B1A0]"
                                     : "text-[#425C3E] dark:text-[#B4CCB0]"
                                 }`}
@@ -2371,10 +2382,10 @@ export default function Home() {
                         <Users className="h-3.5 w-3.5 text-[#A85232] dark:text-[#D97A57]" />
                         {travelerCount} Travelers
                       </span>
-                      {result.road_route?.distance_km && (
+                      {isRoadRouteAvailable(result) && (
                         <span className="flex items-center gap-1.5 font-medium">
                           <Navigation className="h-3.5 w-3.5 text-[#A85232] dark:text-[#D97A57]" />
-                          {result.road_route.distance_km} km road route
+                          {result.road_route?.distance_km} km road route
                         </span>
                       )}
                     </div>
@@ -2406,44 +2417,69 @@ export default function Home() {
                   </div>
 
                   {/* Transport Comparison */}
-                  {result.itinerary?.transport_comparison &&
-                    result.itinerary.transport_comparison.length > 0 && (
+                  {(() => {
+                    const roadOk = isRoadRouteAvailable(result);
+                    const isIntl = Boolean(
+                      result.is_international ||
+                        result.road_route?.is_international
+                    );
+                    const visibleOptions = (
+                      result.itinerary?.transport_comparison || []
+                    ).filter((opt) => {
+                      const mode = (opt.mode || "").toLowerCase();
+                      const isRoadOpt =
+                        mode.includes("road") ||
+                        mode.includes("rental") ||
+                        mode.includes("car") ||
+                        mode.includes("drive");
+                      if (!roadOk && isRoadOpt) return false;
+                      if (
+                        isIntl &&
+                        (mode.includes("train") ||
+                          mode.includes("rail") ||
+                          mode.includes("bus"))
+                      ) {
+                        return false;
+                      }
+                      return true;
+                    });
+                    if (visibleOptions.length === 0) return null;
+                    return (
                       <div className="rounded-xl border border-[#D6CFC4] bg-white p-6 shadow-[0_6px_22px_-12px_rgba(31,27,24,0.12)] dark:border-[#36312C] dark:bg-[#201D1A]">
                         <h3 className="text-sm font-extrabold tracking-tight text-[#1F1B18] dark:text-[#F5F0E8]">
                           How to reach — Estimated Fares
                         </h3>
                         <div className="mt-4 grid gap-3 sm:grid-cols-2">
-                          {result.itinerary.transport_comparison.map(
-                            (opt, idx) => (
-                              <div
-                                key={idx}
-                                className="flex flex-col justify-between rounded-lg border border-[#E5DDD0] bg-[#FAF6F0] p-4 transition hover:border-[#D6CFC4] dark:border-[#322D28] dark:bg-[#1A1714]"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="flex items-center gap-2 text-sm font-bold text-[#1F1B18] dark:text-[#F5F0E8]">
-                                    {getTransportIcon(opt.mode)}
-                                    {opt.mode}
-                                  </span>
-                                  <span className="text-sm font-extrabold text-[#A85232] dark:text-[#E28A68]">
-                                    ₹
-                                    {Number(
-                                      opt.approx_fare_inr ?? 0
-                                    ).toLocaleString("en-IN")}
-                                  </span>
-                                </div>
-                                <p className="mt-2 text-xs text-[#5C534B] dark:text-[#B5ABA0]">
-                                  <Clock className="mr-1 inline h-3 w-3" />
-                                  {opt.duration}
-                                </p>
-                                <p className="mt-1 text-xs text-[#3C352F] dark:text-[#D5CBC0]">
-                                  {opt.best_for}
-                                </p>
+                          {visibleOptions.map((opt, idx) => (
+                            <div
+                              key={idx}
+                              className="flex flex-col justify-between rounded-lg border border-[#E5DDD0] bg-[#FAF6F0] p-4 transition hover:border-[#D6CFC4] dark:border-[#322D28] dark:bg-[#1A1714]"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-2 text-sm font-bold text-[#1F1B18] dark:text-[#F5F0E8]">
+                                  {getTransportIcon(opt.mode)}
+                                  {opt.mode}
+                                </span>
+                                <span className="text-sm font-extrabold text-[#A85232] dark:text-[#E28A68]">
+                                  ₹
+                                  {Number(
+                                    opt.approx_fare_inr ?? 0
+                                  ).toLocaleString("en-IN")}
+                                </span>
                               </div>
-                            )
-                          )}
+                              <p className="mt-2 text-xs text-[#5C534B] dark:text-[#B5ABA0]">
+                                <Clock className="mr-1 inline h-3 w-3" />
+                                {opt.duration}
+                              </p>
+                              <p className="mt-1 text-xs text-[#3C352F] dark:text-[#D5CBC0]">
+                                {opt.best_for}
+                              </p>
+                            </div>
+                          ))}
                         </div>
                       </div>
-                    )}
+                    );
+                  })()}
 
                   {/* Destination Map: Pinned Paper Map Frame */}
                   {result.weather?.coordinates && (
@@ -2685,8 +2721,22 @@ export default function Home() {
                         Booking Links
                       </h3>
                       <div className="mt-3.5 flex flex-col gap-2">
-                        {Object.entries(result.transport_links || {}).map(
-                          ([label, url]) => (
+                        {Object.entries(result.transport_links || {})
+                          .filter(([label]) => {
+                            const isIntl = Boolean(
+                              result.is_international ||
+                                result.road_route?.is_international
+                            );
+                            if (!isIntl) return true;
+                            const k = label.toLowerCase();
+                            return !(
+                              k.includes("irctc") ||
+                              k.includes("confirmtkt") ||
+                              k.includes("redbus") ||
+                              k.includes("abhibus")
+                            );
+                          })
+                          .map(([label, url]) => (
                             <a
                               key={label}
                               href={url}
