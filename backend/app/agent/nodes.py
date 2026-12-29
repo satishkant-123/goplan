@@ -203,6 +203,10 @@ def intake_node(state: TripState) -> Dict[str, Any]:
         origin_country_code, origin_country = normalize_country(
             o.get("country"), o.get("country_code")
         )
+        logs.append(
+            f"[Intake] Origin resolved: {o.get('display_name', o.get('name'))} "
+            f"({o['latitude']:.4f}, {o['longitude']:.4f}) [{origin_country}, {origin_country_code}]"
+        )
     except Exception as e:
         logs.append(f"[Intake] Origin coords warning: {e}")
 
@@ -211,6 +215,10 @@ def intake_node(state: TripState) -> Dict[str, Any]:
         dest_coords = {"lat": d["latitude"], "lon": d["longitude"]}
         dest_country_code, dest_country = normalize_country(
             d.get("country"), d.get("country_code")
+        )
+        logs.append(
+            f"[Intake] Destination resolved: {d.get('display_name', d.get('name'))} "
+            f"({d['latitude']:.4f}, {d['longitude']:.4f}) [{dest_country}, {dest_country_code}]"
         )
     except Exception as e:
         logs.append(f"[Intake] Destination coords warning: {e}")
