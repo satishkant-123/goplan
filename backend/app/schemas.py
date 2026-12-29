@@ -50,6 +50,17 @@ class RoadRouteSummary(BaseModel):
     error: Optional[str] = None
 
 
+class FlightEstimate(BaseModel):
+    fare_per_person_inr: int = 0
+    group_total_inr: int = 0
+    group_round_trip_inr: int = 0
+    style: str = "budget"
+    style_multiplier: float = 1.0
+    duration: str = ""
+    straight_line_km: float = 0.0
+    is_international: bool = False
+
+
 class CostBreakdown(BaseModel):
     stay_inr: int = 0
     transport_inr: int = 0

@@ -15,9 +15,13 @@ class TripState(TypedDict):
     origin_coords: Optional[Dict[str, float]]
     dest_coords: Optional[Dict[str, float]]
     origin_country: Optional[str]
+    origin_country_code: Optional[str]
     dest_country: Optional[str]
+    dest_country_code: Optional[str]
     is_international: bool
+    is_domestic_india: bool
     road_available: bool
+    straight_line_km: Optional[float]
     flight_estimate: Optional[Dict[str, Any]]
 
     # Tool outputs

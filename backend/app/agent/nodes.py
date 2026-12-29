@@ -1,7 +1,7 @@
 import json
 import re
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from google import genai
 from google.genai import types
 
@@ -14,9 +14,29 @@ from app.tools.transport_tool import (
     build_transport_booking_links,
     search_transport_options,
     haversine_km,
+    normalize_country,
+    normalize_style,
+    is_international_route,
     is_domestic_india_route,
     estimate_round_trip_flight_per_person,
+    DOMESTIC_FLIGHT_MIN_KM,
 )
+
+# Per-person baseline ground rates in INR: (stay_per_night, food_per_day, local_travel_per_day)
+GROUND_RATES_PER_PERSON_INR: Dict[tuple[str, str], tuple[int, int, int]] = {
+    ("domestic", "budget"): (1200, 600, 450),
+    ("domestic", "mid-range"): (2500, 1100, 800),
+    ("domestic", "luxury"): (6000, 2200, 1600),
+    ("international", "budget"): (3200, 1400, 800),
+    ("international", "mid-range"): (6500, 2600, 1500),
+    ("international", "luxury"): (14000, 5000, 3000),
+}
+
+SURFACE_STYLE_MULTIPLIERS: Dict[str, float] = {
+    "budget": 1.0,
+    "mid-range": 1.35,
+    "luxury": 1.85,
+}
 
 client = genai.Client(api_key=settings.GEMINI_API_KEY)
 
@@ -174,26 +194,34 @@ def intake_node(state: TripState) -> Dict[str, Any]:
     origin_coords = None
     dest_coords = None
     origin_country = None
+    origin_country_code = None
     dest_country = None
+    dest_country_code = None
     try:
         o = get_coordinates(state["origin"])
         origin_coords = {"lat": o["latitude"], "lon": o["longitude"]}
-        origin_country = o.get("country") or o.get("country_code")
+        origin_country_code, origin_country = normalize_country(
+            o.get("country"), o.get("country_code")
+        )
     except Exception as e:
         logs.append(f"[Intake] Origin coords warning: {e}")
 
     try:
         d = get_coordinates(state["destination"])
         dest_coords = {"lat": d["latitude"], "lon": d["longitude"]}
-        dest_country = d.get("country") or d.get("country_code")
+        dest_country_code, dest_country = normalize_country(
+            d.get("country"), d.get("country_code")
+        )
     except Exception as e:
         logs.append(f"[Intake] Destination coords warning: {e}")
 
     return {
         "origin_coords": origin_coords,
         "dest_coords": dest_coords,
-        "origin_country": origin_country,
-        "dest_country": dest_country,
+        "origin_country": origin_country or None,
+        "origin_country_code": origin_country_code or None,
+        "dest_country": dest_country or None,
+        "dest_country_code": dest_country_code or None,
         "retry_count": state.get("retry_count", 0),
         "budget_feedback": state.get("budget_feedback", ""),
         "logs": logs,
@@ -265,27 +293,43 @@ def hotels_node(state: TripState) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------
-# NODE 4: Transport & Route Agent (ORS/OSRM + Flight Tier + Context Links)
+# NODE 4: Transport & Route Agent (Universal Geography + Distance Flight Pricing)
 # ---------------------------------------------------------
 def transport_node(state: TripState) -> Dict[str, Any]:
     logs = list(state.get("logs", []))
     o = state.get("origin_coords")
     d = state.get("dest_coords")
     travelers = max(state.get("travelers", 1), 1)
+    style = normalize_style(state.get("preferences", {}).get("style"))
 
     origin_country = state.get("origin_country")
+    origin_country_code = state.get("origin_country_code")
     dest_country = state.get("dest_country") or (state.get("weather_data") or {}).get("country")
+    dest_country_code = state.get("dest_country_code") or (state.get("weather_data") or {}).get("country_code")
 
-    crow_km = None
+    straight_line_km: Optional[float] = None
     if o and d:
-        crow_km = round(haversine_km(o["lat"], o["lon"], d["lat"], d["lon"]), 1)
+        straight_line_km = round(haversine_km(o["lat"], o["lon"], d["lat"], d["lon"]), 1)
 
-    is_domestic = is_domestic_india_route(origin_country, dest_country, crow_km)
-    is_international = not is_domestic
+    is_international = is_international_route(
+        origin_country,
+        dest_country,
+        origin_country_code=origin_country_code,
+        dest_country_code=dest_country_code,
+        straight_line_km=straight_line_km,
+    )
+    is_domestic_india = is_domestic_india_route(
+        origin_country,
+        dest_country,
+        straight_line_km=straight_line_km,
+        origin_country_code=origin_country_code,
+        dest_country_code=dest_country_code,
+    )
 
     road_route: Dict[str, Any] = {
         "road_available": False,
         "is_international": is_international,
+        "straight_line_km": straight_line_km,
         "error": "Coordinates missing",
     }
     if o and d:
@@ -302,12 +346,15 @@ def transport_node(state: TripState) -> Dict[str, Any]:
     road_route["is_international"] = is_international
 
     flight_tier = estimate_round_trip_flight_per_person(
-        crow_km or (3500.0 if is_international else 800.0),
+        straight_line_km if straight_line_km is not None else 0.0,
         is_international=is_international,
+        style=style,
     )
+    group_flight_total = flight_tier["fare_per_person_inr"] * travelers
     flight_estimate = {
         **flight_tier,
-        "group_round_trip_inr": flight_tier["fare_per_person_inr"] * travelers,
+        "group_total_inr": group_flight_total,
+        "group_round_trip_inr": group_flight_total,
         "travelers": travelers,
         "is_international": is_international,
     }
@@ -317,26 +364,29 @@ def transport_node(state: TripState) -> Dict[str, Any]:
         state["destination"],
         state["start_date"],
         is_international=is_international,
+        is_domestic_india=is_domestic_india,
     )
     context = search_transport_options(state["origin"], state["destination"])
 
     if road_available:
         logs.append(
-            f"[Transport] Domestic road route: {road_route.get('distance_km')} km "
-            f"via {road_route.get('provider')}."
+            f"[Transport] Domestic road route ({straight_line_km} km straight-line): "
+            f"{road_route.get('distance_km')} km via {road_route.get('provider')}."
         )
     else:
         logs.append(
             f"[Transport] Road unavailable (international={is_international}, "
-            f"reason={road_route.get('reason') or road_route.get('error')}). "
-            f"Primary mode: Flight (₹{flight_estimate['fare_per_person_inr']}/person, "
-            f"₹{flight_estimate['group_round_trip_inr']} round-trip group total)."
+            f"straight_line_km={straight_line_km}, reason={road_route.get('reason') or road_route.get('error')}). "
+            f"Primary mode: Flight (₹{flight_estimate['fare_per_person_inr']}/person [{style}], "
+            f"₹{group_flight_total} round-trip group total)."
         )
 
     return {
         "road_route": road_route,
         "road_available": road_available,
         "is_international": is_international,
+        "is_domestic_india": is_domestic_india,
+        "straight_line_km": straight_line_km,
         "flight_estimate": flight_estimate,
         "transport_links": links,
         "transport_context": context,
@@ -354,36 +404,48 @@ def budget_verifier_node(state: TripState) -> Dict[str, Any]:
     budget = state["budget_inr"]
     retry = state.get("retry_count", 0)
     interests = state.get("preferences", {}).get("interests", [])
+    canon_style = normalize_style(state.get("preferences", {}).get("style"))
     is_international = bool(state.get("is_international", False))
     road_available = bool(state.get("road_available", False))
+    straight_line_km = float(state.get("straight_line_km") or 0.0)
     flight_estimate = state.get("flight_estimate") or {}
 
-    if is_international:
-        stay_per_person_night = 3500 if retry == 0 else 2500
-        food_per_person_day = 1500 if retry == 0 else 1000
-        local_travel_per_person_day = 900 if retry == 0 else 600
-        # Never downgrade international flights to a fake domestic/road fare
-        transport_round_trip_per_person = int(
-            flight_estimate.get("fare_per_person_inr") or 42500
+    scope = "international" if is_international else "domestic"
+    base_stay_pp, base_food_pp, base_local_pp = GROUND_RATES_PER_PERSON_INR[
+        (scope, canon_style)
+    ]
+
+    # On budget retry, gently step down ground stays/dining only — never cut flight fares
+    ground_factor = 0.85 if retry > 0 else 1.0
+    stay_per_person_night = int(round((base_stay_pp * ground_factor) / 50.0) * 50)
+    food_per_person_day = int(round((base_food_pp * ground_factor) / 50.0) * 50)
+    local_travel_per_person_day = int(round((base_local_pp * ground_factor) / 50.0) * 50)
+
+    # Immutable primary transport cost computed in Python
+    if is_international or not road_available:
+        transport_total = int(
+            flight_estimate.get("group_total_inr")
+            or flight_estimate.get("group_round_trip_inr")
+            or 0
         )
-    elif not road_available:
-        stay_per_person_night = 1200 if retry == 0 else 650
-        food_per_person_day = 600 if retry == 0 else 350
-        local_travel_per_person_day = 500 if retry == 0 else 250
-        transport_round_trip_per_person = int(
-            flight_estimate.get("fare_per_person_inr") or 12500
+    elif canon_style == "luxury" and straight_line_km >= DOMESTIC_FLIGHT_MIN_KM:
+        transport_total = int(
+            flight_estimate.get("group_total_inr")
+            or flight_estimate.get("group_round_trip_inr")
+            or 0
         )
     else:
-        stay_per_person_night = 1200 if retry == 0 else 650
-        food_per_person_day = 600 if retry == 0 else 350
-        local_travel_per_person_day = 500 if retry == 0 else 250
-        transport_round_trip_per_person = 3500 if retry == 0 else 1600
+        # Distance-based domestic surface round-trip (Train / AC Bus) per person
+        surface_mult = SURFACE_STYLE_MULTIPLIERS[canon_style]
+        surface_base_pp = max(1200.0, straight_line_km * 4.0)
+        surface_pp = int(round((surface_base_pp * surface_mult) / 100.0) * 100)
+        transport_total = surface_pp * travelers
 
     activities_total, matched_activities = _estimate_activities_cost(interests, travelers)
 
     breakdown = {
         "stay_inr": stay_per_person_night * max(days - 1, 1) * travelers,
-        "transport_inr": transport_round_trip_per_person * travelers,
+        "transport_inr": transport_total,
         "food_inr": food_per_person_day * days * travelers,
         "local_travel_inr": local_travel_per_person_day * days * travelers,
         "activities_inr": activities_total,
@@ -403,9 +465,9 @@ def budget_verifier_node(state: TripState) -> Dict[str, Any]:
     else:
         diff = total - budget
         switch_note = (
-            "Switched to budget stays and economical dining (realistic round-trip flights retained)."
+            "Trimmed ground stay/dining estimates while keeping realistic round-trip flights intact."
             if is_international or not road_available
-            else "Switched to budget hostels, trains/buses, and economical dining."
+            else "Switched to more economical stays, transit, and dining."
         )
         feedback = (
             f"Over budget by ₹{diff} (Estimated ₹{total} vs Budget ₹{budget}). "
@@ -430,34 +492,39 @@ def budget_verifier_node(state: TripState) -> Dict[str, Any]:
 def itinerary_writer_node(state: TripState) -> Dict[str, Any]:
     logs = list(state.get("logs", []))
     interests = state.get("preferences", {}).get("interests", [])
+    canon_style = normalize_style(state.get("preferences", {}).get("style"))
     travelers = max(state.get("travelers", 1), 1)
     days_count = max(state.get("days", 1), 1)
     is_international = bool(state.get("is_international", False))
     road_available = bool(state.get("road_available", False))
+    straight_line_km = float(state.get("straight_line_km") or 0.0)
     flight_estimate = state.get("flight_estimate") or {}
     flight_per_person = int(flight_estimate.get("fare_per_person_inr") or 0)
     flight_group_total = int(
-        flight_estimate.get("group_round_trip_inr") or (flight_per_person * travelers)
+        flight_estimate.get("group_total_inr")
+        or flight_estimate.get("group_round_trip_inr")
+        or (flight_per_person * travelers)
     )
     flight_duration = flight_estimate.get("duration") or "6–9 hrs (each way)"
     use_flight_only = is_international or not road_available
 
+    # Single source of truth for transport_inr (immutable for flight routes)
     verified_transport_total = (
         flight_group_total
-        if use_flight_only and flight_group_total > 0
+        if use_flight_only
         else int((state.get("estimated_cost_breakdown") or {}).get("transport_inr") or 0)
     )
 
     mode_instruction = (
         f"IMPORTANT: This is a {'long-distance/international' if is_international else 'long-distance (>1500 km)'} route where road travel is NOT available. "
-        f"ONLY include 'Flight' in `transport_comparison` with `approx_fare_inr`: {verified_transport_total} (round-trip group total for {travelers} travelers) and `duration`: '{flight_duration}'. "
-        f"Do NOT include Train, Bus, or Road/Rental options."
+        f"ONLY include 'Flight' in `transport_comparison` with `approx_fare_inr`: {verified_transport_total} (round-trip group total for {travelers} travelers, {canon_style} style) and `duration`: '{flight_duration}'. "
+        f"Do NOT include Train, Bus, or Road/Rental options, and NEVER write 'Not recommended' rows."
         if use_flight_only
         else "Include realistic domestic options (Flight | Train | Bus | Road/Rental) in `transport_comparison`."
     )
 
     prompt = f"""
-    You are GoPlan's expert AI tour planner. Create a detailed, practical {state['days']}-day itinerary
+    You are GoPlan's expert AI tour planner. Create a detailed, practical {state['days']}-day {canon_style} itinerary
     from {state['origin']} to {state['destination']} starting {state['start_date']} for {state['travelers']} travelers.
 
     Budget: ₹{state['budget_inr']}
@@ -466,7 +533,7 @@ def itinerary_writer_node(state: TripState) -> Dict[str, Any]:
     Preferences: {json.dumps(state.get('preferences', {}))}
     Requested Interests & Activities: {json.dumps(interests)}
     Road Route Summary: {json.dumps(state.get('road_route', {}))}
-    Round-Trip Flight Estimate (group total for {travelers} travelers): ₹{verified_transport_total}
+    Round-Trip Flight Estimate (group total for {travelers} travelers, {canon_style}): ₹{flight_group_total}
     Weather Forecast: {json.dumps((state.get('weather_data') or {}).get('daily_forecast', []))}
     Nearby Hotels: {json.dumps([h['name'] for h in state.get('hotels', [])[:5]])}
 
@@ -511,7 +578,7 @@ def itinerary_writer_node(state: TripState) -> Dict[str, Any]:
     - {mode_instruction}
     - Include 3 to 4 realistic, geographically clustered stops per day (no zigzagging).
     - All costs (`approx_cost_inr`, `cost_breakdown`, `estimated_day_cost_inr`) MUST strictly be the TOTAL for all {state['travelers']} travelers (not per person).
-    - Do NOT include outbound or return flight airfare inside `cost_breakdown.activities_inr` or `stay_inr` — flights are tracked strictly under top-level Transport (₹{verified_transport_total} round-trip total). You may list Day 1 arrival/outbound flight and Day {state['days']} return flight stops with `approx_cost_inr: 0` or label their fare clearly in the activity description.
+    - Do NOT include outbound or return flight airfare inside `cost_breakdown.activities_inr` or `stay_inr` — flights are tracked strictly under top-level Transport (₹{verified_transport_total} round-trip total). You may list Day 1 arrival/outbound flight and Day {state['days']} return flight stops with `approx_cost_inr: 0` or note the fare in the activity description.
     - If the user's interests include paid or adventure activities (such as paragliding, river rafting, bungee jumping, trekking, scuba, camping, zipline, scooty rental, etc.), schedule them as explicit timed stops with realistic market rates multiplied by {state['travelers']} travelers, and include that amount in that day's `cost_breakdown.activities_inr`.
     - WEATHER-AWARE SCHEDULING: Check `rain_probability_pct` in the Weather Forecast. Do NOT schedule outdoor adventure activities on any day where `rain_probability_pct > 50`—move them to a clearer day (<= 50% rain chance) and provide a practical indoor `rain_backup` for the rainy day.
     - Make sure `estimated_day_cost_inr` equals the sum of `stay_inr + food_inr + local_travel_inr + activities_inr`.
@@ -543,7 +610,7 @@ def itinerary_writer_node(state: TripState) -> Dict[str, Any]:
                     {
                         "time": "08:00 AM - 02:00 PM",
                         "place": f"Outbound Flight: {state['origin']} → {state['destination']}",
-                        "activity": f"Direct/connecting flight included in round-trip Transport budget (₹{verified_transport_total:,} group total).",
+                        "activity": f"Round-trip {canon_style} airfare tracked under Transport (₹{verified_transport_total:,} group total).",
                         "travel_from_prev": f"Airport departure from {state['origin']}",
                         "approx_cost_inr": 0,
                     }
@@ -605,61 +672,77 @@ def itinerary_writer_node(state: TripState) -> Dict[str, Any]:
                     "mode": "Flight",
                     "approx_fare_inr": verified_transport_total,
                     "duration": flight_duration,
-                    "best_for": "Round-trip air travel (all travelers)",
+                    "best_for": f"Round-trip {canon_style} air travel (all travelers)",
                 }
             ]
         else:
+            surface_dist = (state.get("road_route") or {}).get("distance_km") or straight_line_km
+            train_pp = int(round(max(1200.0, surface_dist * 3.5) / 100.0) * 100)
+            bus_pp = int(round(max(900.0, surface_dist * 2.8) / 100.0) * 100)
+            road_group = int(round(max(2000.0, surface_dist * 12.0) / 100.0) * 100)
+            road_hrs = (state.get("road_route") or {}).get("duration_hours")
             fallback_comparison = [
                 {
                     "mode": "Flight",
-                    "approx_fare_inr": flight_group_total or verified_transport_total,
+                    "approx_fare_inr": flight_group_total,
                     "duration": flight_duration,
                     "best_for": "Fastest travel option",
                 },
                 {
                     "mode": "Train",
-                    "approx_fare_inr": 1500 * travelers,
-                    "duration": "6–9 hrs",
+                    "approx_fare_inr": train_pp * travelers,
+                    "duration": "Varies by train",
                     "best_for": "Budget & comfort",
                 },
                 {
                     "mode": "Bus",
-                    "approx_fare_inr": 1200 * travelers,
-                    "duration": "7–10 hrs",
-                    "best_for": "Direct overnight travel",
+                    "approx_fare_inr": bus_pp * travelers,
+                    "duration": "Overnight direct",
+                    "best_for": "Economical road option",
                 },
                 {
                     "mode": "Road/Rental",
-                    "approx_fare_inr": 3500,
-                    "duration": f"{(state.get('road_route') or {}).get('duration_hours', '6–8')} hrs",
+                    "approx_fare_inr": road_group,
+                    "duration": f"{road_hrs} hrs" if road_hrs else "By road",
                     "best_for": "Flexible group road trip",
                 },
             ]
 
         final_itinerary = {
             "trip_title": f"{state['origin']} to {state['destination']} ({days_count}-Day Plan)",
-            "summary": f"A balanced {days_count}-day itinerary for {travelers} travelers.",
+            "summary": f"A balanced {days_count}-day {canon_style} itinerary for {travelers} travelers.",
             "transport_comparison": fallback_comparison,
             "days": fallback_days,
         }
 
-    # 1. Sanitize transport_comparison strictly (never show Road/Train/Bus when unavailable)
+    # 1. Sanitize transport_comparison strictly (never show Road/Train/Bus or "Not recommended" when unavailable)
     raw_comparison = final_itinerary.get("transport_comparison") or []
+    filtered_comparison = [
+        opt
+        for opt in raw_comparison
+        if "not recommended" not in str(opt.get("best_for", "")).lower()
+        and "not applicable" not in str(opt.get("best_for", "")).lower()
+        and "not recommended" not in str(opt.get("duration", "")).lower()
+        and "not applicable" not in str(opt.get("duration", "")).lower()
+    ]
+
     if use_flight_only:
         flight_only_opts = [
             opt
-            for opt in raw_comparison
+            for opt in filtered_comparison
             if "flight" in str(opt.get("mode", "")).lower()
             or "air" in str(opt.get("mode", "")).lower()
         ]
         if flight_only_opts:
-            # Lock fare to realistic server-side round-trip group total
             primary_opt = dict(flight_only_opts[0])
             primary_opt["mode"] = "Flight"
             primary_opt["approx_fare_inr"] = verified_transport_total
             if not primary_opt.get("duration"):
                 primary_opt["duration"] = flight_duration
-            primary_opt["best_for"] = primary_opt.get("best_for") or "Round-trip air travel (all travelers)"
+            primary_opt["best_for"] = (
+                primary_opt.get("best_for")
+                or f"Round-trip {canon_style} air travel (all travelers)"
+            )
             final_itinerary["transport_comparison"] = [primary_opt]
         else:
             final_itinerary["transport_comparison"] = [
@@ -667,18 +750,20 @@ def itinerary_writer_node(state: TripState) -> Dict[str, Any]:
                     "mode": "Flight",
                     "approx_fare_inr": verified_transport_total,
                     "duration": flight_duration,
-                    "best_for": "Round-trip air travel (all travelers)",
+                    "best_for": f"Round-trip {canon_style} air travel (all travelers)",
                 }
             ]
     elif not road_available:
         final_itinerary["transport_comparison"] = [
             opt
-            for opt in raw_comparison
+            for opt in filtered_comparison
             if not any(
                 bad in str(opt.get("mode", "")).lower()
                 for bad in ("road", "rental", "car", "drive")
             )
         ]
+    else:
+        final_itinerary["transport_comparison"] = filtered_comparison
 
     # 2. Deterministic Python math reconciliation (flights strictly under Transport, never Activities)
     days_list = final_itinerary.get("days", [])
@@ -715,7 +800,6 @@ def itinerary_writer_node(state: TripState) -> Dict[str, Any]:
         if flight_stops_cost > 0 and activities >= flight_stops_cost:
             activities -= flight_stops_cost
         elif flight_stops_cost > 0 and activities > non_flight_stops_sum:
-            # LLM likely bundled flight airfare into activities_inr; clamp to non-flight activity cost
             activities = max(non_flight_stops_sum - food, 0) if non_flight_stops_sum > food else 0
 
         # Ensure paid non-flight stops aren't undercounted in activities_inr
@@ -745,7 +829,7 @@ def itinerary_writer_node(state: TripState) -> Dict[str, Any]:
     final_budget_ok = final_total <= state["budget_inr"]
 
     logs.append(
-        f"[ItineraryWriter] Generated {len(days_list)}-day itinerary. "
+        f"[ItineraryWriter] Generated {len(days_list)}-day {canon_style} itinerary. "
         f"Reconciled total: ₹{final_total} (Transport: ₹{verified_transport_total}, "
         f"Budget OK: {final_budget_ok})."
     )

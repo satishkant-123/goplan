@@ -2427,6 +2427,16 @@ export default function Home() {
                       result.itinerary?.transport_comparison || []
                     ).filter((opt) => {
                       const mode = (opt.mode || "").toLowerCase();
+                      const bestFor = (opt.best_for || "").toLowerCase();
+                      const duration = (opt.duration || "").toLowerCase();
+                      if (
+                        bestFor.includes("not recommended") ||
+                        bestFor.includes("not applicable") ||
+                        duration.includes("not recommended") ||
+                        duration.includes("not applicable")
+                      ) {
+                        return false;
+                      }
                       const isRoadOpt =
                         mode.includes("road") ||
                         mode.includes("rental") ||
